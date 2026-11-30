@@ -1,0 +1,23 @@
+# Build and release output
+/build/
+/dist/
+/.build/
+/DerivedData/
+*.app/
+*.dmg
+*.zip
+*.dSYM/
+
+# macOS and Xcode
+.DS_Store
+xcuserdata/
+*.xcuserstate
+
+# Local configuration and credentials
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.mobileprovision

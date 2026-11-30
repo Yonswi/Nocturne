@@ -1,0 +1,25 @@
+name: Build macOS
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build Nocturne
+        run: ./build.sh
+      - name: Verify the app bundle
+        run: |
+          plutil -lint build/Nocturne.app/Contents/Info.plist
+          codesign --verify --deep --strict build/Nocturne.app
+          lipo -verify_arch arm64 build/Nocturne.app/Contents/MacOS/Nocturne
