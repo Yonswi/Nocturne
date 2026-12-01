@@ -68,6 +68,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         item.button?.target = self
         item.button?.action = #selector(togglePopover)
         popover.behavior = .transient
+        popover.animates = false
         popover.delegate = self
         let controller = PopoverHostingController(rootView: PopoverView(
             manager: manager,
@@ -107,6 +108,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         return manager.prepareToQuit { sender.reply(toApplicationShouldTerminate: $0) }
     }
 
+    func popoverWillShow(_ notification: Notification) {
+        popover.contentViewController?.view.window?.animationBehavior = .none
+    }
+
     func popoverDidShow(_ notification: Notification) {
         manager.setPanelVisible(true)
         startPopoverMonitors()
@@ -115,10 +120,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     func popoverDidClose(_ notification: Notification) {
         manager.setPanelVisible(false)
         stopPopoverMonitors()
+        popoverState.resetForDismissal()
     }
 
     private func closePopover() {
         guard popover.isShown else { return }
+        popover.animates = false
+        popover.contentViewController?.view.window?.animationBehavior = .none
         popover.performClose(nil)
     }
 
@@ -154,10 +162,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
 
     private func repositionPopover() {
         guard popover.isShown, let button = item?.button else { return }
-        let previous = popover.animates
         popover.animates = false
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        popover.animates = previous
     }
 
     @objc private func togglePopover() {
@@ -165,16 +171,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             closePopover()
         } else if let button = item?.button {
             manager.refresh()
-            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            if popoverState.settingsShown {
+                popoverState.resetForDismissal()
+            }
+            popover.animates = false
             let measured = popoverController?.measuredHeight ?? lastMeasuredHeight
             if measured > 1 {
                 lastMeasuredHeight = measured
-                popover.animates = false
                 popover.contentSize = NSSize(width: PopoverView.width, height: measured)
             }
-            popover.animates = !reduceMotion
             NSApp.activate()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.animationBehavior = .none
             popover.contentViewController?.view.window?.makeKey()
         }
     }
@@ -188,10 +196,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             || abs(popover.contentSize.width - target.width) > 0.5
         else { return }
 
-        let previous = popover.animates
         popover.animates = false
         popover.contentSize = target
-        popover.animates = previous
     }
 
     private func updateStatus(_ phase: SleepManager.Phase) {
