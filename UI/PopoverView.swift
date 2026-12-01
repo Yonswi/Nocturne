@@ -25,6 +25,15 @@ final class PopoverState: ObservableObject {
     @Published var hoveringQuit = false
     @Published var hoveringConfigure = false
     @Published var dotPulsing = false
+
+    func resetForDismissal() {
+        settingsShown = false
+        confirmingPasswordless = false
+        hoveredDuration = nil
+        hoveringSettings = false
+        hoveringQuit = false
+        hoveringConfigure = false
+    }
 }
 
 struct PopoverView: View {
@@ -74,7 +83,6 @@ struct PopoverView: View {
                     .modifier(PageVisibility(visible: state.settingsShown, offset: 8))
             }
             .clipped()
-            .animation(pageAnimation, value: state.settingsShown)
 
             if !manager.passwordlessReady {
                 passwordlessPrompt
@@ -488,14 +496,15 @@ struct PopoverView: View {
     private var footer: some View {
         HStack {
             Button {
-                state.settingsShown.toggle()
+                withAnimation(pageAnimation) {
+                    state.settingsShown.toggle()
+                }
             } label: {
                 Label(
                     state.settingsShown ? "Назад" : "Настройки",
                     systemImage: state.settingsShown ? "chevron.left" : "slider.horizontal.3"
                 )
                 .contentTransition(reduceMotion ? .identity : .opacity)
-                .animation(pageAnimation, value: state.settingsShown)
                 .frame(minWidth: 96, alignment: .leading)
                 .padding(.horizontal, 8)
                 .frame(height: 27)
