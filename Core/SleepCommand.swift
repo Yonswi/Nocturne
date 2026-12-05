@@ -12,6 +12,7 @@ enum SleepCommand {
         process.standardInput = FileHandle.nullDevice
         try process.run()
         let data = output.fileHandleForReading.readDataToEndOfFile()
+        try? output.fileHandleForReading.close()
         process.waitUntilExit()
 
         let message = String(decoding: data, as: UTF8.self)

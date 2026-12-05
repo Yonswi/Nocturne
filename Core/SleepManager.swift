@@ -69,8 +69,10 @@ final class SleepManager: ObservableObject {
             checkBattery()
         }
     }
-    @Published var threshold = UserDefaults.standard.object(forKey: "batteryThreshold") as? Int ?? 20 {
+    @Published var threshold = min(100, max(5, UserDefaults.standard.object(forKey: "batteryThreshold") as? Int ?? 20)) {
         didSet {
+            let clamped = min(100, max(5, threshold))
+            if threshold != clamped { threshold = clamped; return }
             UserDefaults.standard.set(threshold, forKey: "batteryThreshold")
             checkBattery()
         }
@@ -79,11 +81,13 @@ final class SleepManager: ObservableObject {
     private let clock = ContinuousClock()
     private var deadline: ContinuousClock.Instant?
     private var lease: URL?
-    private var timer: Timer?
+    private var displayTimer: Timer?
+    private var deadlineTimer: Timer?
+    private var stopWatchdogTimer: Timer?
+    private var powerSourceRunLoopSource: CFRunLoopSource?
     private var assertion: IOPMAssertionID = 0
     private var readySignal: DispatchSourceSignal?
     private var panelVisible = false
-    private var stoppedAt: ContinuousClock.Instant?
     private var terminationReply: ((Bool) -> Void)?
     private var initialAuthorizationCheck: Task<Void, Never>?
 
@@ -102,28 +106,73 @@ final class SleepManager: ObservableObject {
         }
     }
 
-    func setPanelVisible(_ visible: Bool) {
-        panelVisible = visible
-        updateTimer()
+    deinit {
+        displayTimer?.invalidate()
+        deadlineTimer?.invalidate()
+        stopWatchdogTimer?.invalidate()
+        readySignal?.cancel()
+        if let source = powerSourceRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            CFRunLoopSourceInvalidate(source)
+        }
     }
 
-    private func updateTimer() {
-        guard panelVisible || phase != .off else {
-            timer?.invalidate()
-            timer = nil
-            return
+    func setPanelVisible(_ visible: Bool) {
+        panelVisible = visible
+        if visible {
+            updateRemaining()
         }
-        guard timer == nil else { return }
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tick() }
+        updateMonitors()
+    }
+
+    private func updateMonitors() {
+        let needsPowerMonitor = panelVisible || phase != .off
+        if needsPowerMonitor {
+            startPowerSourceMonitor()
+        } else {
+            stopPowerSourceMonitor()
         }
-        timer.tolerance = 0.15
-        self.timer = timer
-        RunLoop.main.add(timer, forMode: .common)
+
+        let needsDisplayTimer = panelVisible && phase == .active && deadline != nil
+        if needsDisplayTimer {
+            if displayTimer == nil {
+                let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.updateRemaining() }
+                }
+                timer.tolerance = 0.15
+                displayTimer = timer
+                RunLoop.main.add(timer, forMode: .common)
+            }
+        } else {
+            displayTimer?.invalidate()
+            displayTimer = nil
+        }
+    }
+
+    private func startPowerSourceMonitor() {
+        guard powerSourceRunLoopSource == nil else { return }
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        guard let source = IOPSNotificationCreateRunLoopSource({ context in
+            guard let context else { return }
+            let manager = Unmanaged<SleepManager>.fromOpaque(context).takeUnretainedValue()
+            Task { @MainActor [weak manager] in
+                manager?.refreshBattery()
+            }
+        }, context)?.takeRetainedValue() else { return }
+        powerSourceRunLoopSource = source
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+    }
+
+    private func stopPowerSourceMonitor() {
+        guard let source = powerSourceRunLoopSource else { return }
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        CFRunLoopSourceInvalidate(source)
+        powerSourceRunLoopSource = nil
     }
 
     func refresh() {
         refreshBattery()
+        updateRemaining()
         let currentLoginStatus = SMAppService.mainApp.status
         if loginStatus != currentLoginStatus { loginStatus = currentLoginStatus }
     }
@@ -143,10 +192,13 @@ final class SleepManager: ObservableObject {
     }
 
     func prepareToQuit(reply: @escaping (Bool) -> Void) -> NSApplication.TerminateReply {
-        guard phase != .off else { return .terminateNow }
+        guard phase != .off else {
+            stopPowerSourceMonitor()
+            return .terminateNow
+        }
         terminationReply = reply
         if phase != .stopping { stop() }
-        else if stoppedAt == nil { stoppedAt = clock.now }
+        else if stopWatchdogTimer == nil { startStopWatchdog() }
         return .terminateLater
     }
 
@@ -216,7 +268,7 @@ final class SleepManager: ObservableObject {
             lease = url
             show(nil)
             phase = .starting
-            updateTimer()
+            updateMonitors()
             launchGuardian(lease: url)
         } catch {
             show("Не удалось начать сеанс. \(error.localizedDescription)", error: true)
@@ -254,23 +306,64 @@ final class SleepManager: ObservableObject {
             return
         }
         assertion = id
-        startDeadline()
+        let seconds = duration.rawValue * 3600
+        deadline = seconds == 0 ? nil : clock.now.advanced(by: .seconds(seconds))
+        remaining = seconds == 0 ? nil : Double(seconds)
         phase = .active
+        scheduleDeadlineTimer()
+        updateMonitors()
     }
 
-    private func tick() {
-        refreshBattery()
-        if phase == .active, let deadline {
-            let left = clock.now.duration(to: deadline)
-            remaining = max(0, Double(left.components.seconds) + Double(left.components.attoseconds) / 1e18)
-            if left <= .zero { stop("Таймер завершён.") }
-        }
+    private func updateRemaining() {
+        guard phase == .active, let deadline else { return }
+        let left = clock.now.duration(to: deadline)
+        let seconds = max(0, Double(left.components.seconds) + Double(left.components.attoseconds) / 1e18)
+        remaining = seconds
+        if left <= .zero { stop("Таймер завершён.") }
+    }
 
-        if phase == .stopping, let stoppedAt, clock.now - stoppedAt >= .seconds(12) {
-            self.stoppedAt = nil
-            show("macOS ещё не подтвердила завершение сеанса. Nocturne продолжает восстановление сна.", error: true)
-            replyToTermination(false)
+    private func scheduleDeadlineTimer() {
+        deadlineTimer?.invalidate()
+        deadlineTimer = nil
+        guard phase == .active, let deadline else { return }
+        let left = clock.now.duration(to: deadline)
+        let seconds = Double(left.components.seconds) + Double(left.components.attoseconds) / 1e18
+        guard seconds > 0 else {
+            stop("Таймер завершён.")
+            return
         }
+        let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleDeadlineFired() }
+        }
+        timer.tolerance = min(1.0, max(0.05, seconds * 0.01))
+        deadlineTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func handleDeadlineFired() {
+        deadlineTimer = nil
+        guard phase == .active, let deadline else { return }
+        if clock.now >= deadline {
+            remaining = 0
+            stop("Таймер завершён.")
+        } else {
+            scheduleDeadlineTimer()
+        }
+    }
+
+    private func startStopWatchdog() {
+        stopWatchdogTimer?.invalidate()
+        let timer = Timer(timeInterval: 12, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.phase == .stopping else { return }
+                self.stopWatchdogTimer = nil
+                self.show("macOS ещё не подтвердила завершение сеанса. Nocturne продолжает восстановление сна.", error: true)
+                self.replyToTermination(false)
+            }
+        }
+        timer.tolerance = 0.5
+        stopWatchdogTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func checkBattery() {
@@ -283,6 +376,8 @@ final class SleepManager: ObservableObject {
         let seconds = duration.rawValue * 3600
         deadline = seconds == 0 ? nil : clock.now.advanced(by: .seconds(seconds))
         remaining = seconds == 0 ? nil : Double(seconds)
+        scheduleDeadlineTimer()
+        updateMonitors()
     }
 
     private func stop(_ message: String? = nil, error: Bool = false) {
@@ -297,15 +392,21 @@ final class SleepManager: ObservableObject {
             replyToTermination(false)
             return
         }
+        deadlineTimer?.invalidate()
+        deadlineTimer = nil
         phase = .stopping
-        stoppedAt = clock.now
+        startStopWatchdog()
+        updateMonitors()
         show(message, error: error)
     }
 
     private func finish() {
         if let lease { try? FileManager.default.removeItem(at: lease) }
         lease = nil
-        stoppedAt = nil
+        deadlineTimer?.invalidate()
+        deadlineTimer = nil
+        stopWatchdogTimer?.invalidate()
+        stopWatchdogTimer = nil
         deadline = nil
         remaining = nil
         if assertion != 0 {
@@ -313,7 +414,7 @@ final class SleepManager: ObservableObject {
             assertion = 0
         }
         phase = .off
-        updateTimer()
+        updateMonitors()
         replyToTermination(true)
     }
 
