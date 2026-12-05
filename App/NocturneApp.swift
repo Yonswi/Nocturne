@@ -52,9 +52,8 @@ private final class PopoverHostingController: NSViewController {
 @MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let manager = SleepManager()
-    private let popoverState = PopoverState()
-    private let popover = NSPopover()
-    private var popoverController: PopoverHostingController?
+    private var popoverState: PopoverState?
+    private var popover: NSPopover?
     private var lastMeasuredHeight: CGFloat = 0
     private var item: NSStatusItem?
     private var status: AnyCancellable?
@@ -67,19 +66,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         self.item = item
         item.button?.target = self
         item.button?.action = #selector(togglePopover)
-        popover.behavior = .transient
-        popover.animates = false
-        popover.delegate = self
-        let controller = PopoverHostingController(rootView: PopoverView(
-            manager: manager,
-            state: popoverState,
-            quit: { NSApp.terminate(nil) },
-            onHeightChange: { [weak self] height in
-                self?.updatePopoverHeight(height)
-            }
-        ))
-        self.popoverController = controller
-        popover.contentViewController = controller
         status = manager.$phase.sink { [weak self] phase in self?.updateStatus(phase) }
 
         let spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -105,11 +91,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         stopPopoverMonitors()
+        teardownPopover()
         return manager.prepareToQuit { sender.reply(toApplicationShouldTerminate: $0) }
     }
 
     func popoverWillShow(_ notification: Notification) {
-        popover.contentViewController?.view.window?.animationBehavior = .none
+        popover?.contentViewController?.view.window?.animationBehavior = .none
     }
 
     func popoverDidShow(_ notification: Notification) {
@@ -120,14 +107,25 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     func popoverDidClose(_ notification: Notification) {
         manager.setPanelVisible(false)
         stopPopoverMonitors()
-        popoverState.resetForDismissal()
+        let closingPopover = notification.object as? NSPopover
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.popover === closingPopover, !(closingPopover?.isShown ?? false) else { return }
+            self.teardownPopover()
+        }
     }
 
     private func closePopover() {
-        guard popover.isShown else { return }
+        guard let popover, popover.isShown else { return }
         popover.animates = false
         popover.contentViewController?.view.window?.animationBehavior = .none
         popover.performClose(nil)
+    }
+
+    private func teardownPopover() {
+        popover?.delegate = nil
+        popover?.contentViewController = nil
+        popover = nil
+        popoverState = nil
     }
 
     private func startPopoverMonitors() {
@@ -161,25 +159,44 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     }
 
     private func repositionPopover() {
-        guard popover.isShown, let button = item?.button else { return }
+        guard let popover, popover.isShown, let button = item?.button else { return }
         popover.animates = false
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
 
     @objc private func togglePopover() {
-        if popover.isShown {
+        if let popover, popover.isShown {
             closePopover()
         } else if let button = item?.button {
             manager.refresh()
-            if popoverState.settingsShown {
-                popoverState.resetForDismissal()
-            }
+            teardownPopover()
+
+            let state = PopoverState()
+            let controller = PopoverHostingController(rootView: PopoverView(
+                manager: manager,
+                state: state,
+                quit: { NSApp.terminate(nil) },
+                onHeightChange: { [weak self] height in
+                    self?.updatePopoverHeight(height)
+                }
+            ))
+            let popover = NSPopover()
+            popover.behavior = .transient
             popover.animates = false
-            let measured = popoverController?.measuredHeight ?? lastMeasuredHeight
+            popover.delegate = self
+            popover.contentViewController = controller
+
+            self.popoverState = state
+            self.popover = popover
+
+            let measured = controller.measuredHeight
             if measured > 1 {
                 lastMeasuredHeight = measured
                 popover.contentSize = NSSize(width: PopoverView.width, height: measured)
+            } else if lastMeasuredHeight > 1 {
+                popover.contentSize = NSSize(width: PopoverView.width, height: lastMeasuredHeight)
             }
+
             NSApp.activate()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             popover.contentViewController?.view.window?.animationBehavior = .none
@@ -188,6 +205,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     }
 
     private func updatePopoverHeight(_ rawHeight: CGFloat) {
+        guard let popover else { return }
         let height = ceil(rawHeight)
         guard height > 1 else { return }
         lastMeasuredHeight = height
