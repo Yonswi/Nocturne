@@ -25,15 +25,6 @@ final class PopoverState: ObservableObject {
     @Published var hoveringQuit = false
     @Published var hoveringConfigure = false
     @Published var dotPulsing = false
-
-    func resetForDismissal() {
-        settingsShown = false
-        confirmingPasswordless = false
-        hoveredDuration = nil
-        hoveringSettings = false
-        hoveringQuit = false
-        hoveringConfigure = false
-    }
 }
 
 struct PopoverView: View {
